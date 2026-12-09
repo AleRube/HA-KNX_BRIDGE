@@ -1,5 +1,5 @@
 name: INIM KNX Bridge
-version: "1.1.0"
+version: "1.1.1"
 slug: inim_knx_bridge
 description: Ponte KNX tra la centrale INIM (PrimeLAN) e Home Assistant (routing)
 url: https://github.com/AleRube/HA-KNX_BRIDGE

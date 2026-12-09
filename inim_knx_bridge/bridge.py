@@ -144,6 +144,8 @@ class Bridge:
         self.cache = {}           # "ga" (hex) -> cEMI dell'ultimo valore inviato dalla centrale
         self.cache_dirty = False
         self.need_sync = False    # chiedere il SYNC alla centrale al primo contatto
+        self.missing = set()      # letture di HA senza valore in memoria
+        self.missing_task = None
 
         self.client = None        # (ip, porta) della centrale
         self.channel = None       # canale tunnel
@@ -233,6 +235,14 @@ class Bridge:
             log.info("Memoria -> HA   %s", describe(resp))
         return True
 
+    def report_missing(self):
+        self.missing_task = None
+        if self.missing:
+            log.info("Letture di HA senza valore in memoria (%s indirizzi, es. %s): arriveranno "
+                     "al prossimo invio della centrale o al SYNC",
+                     len(self.missing), ", ".join(sorted(self.missing)[:5]))
+            self.missing.clear()
+
     async def request_sync(self):
         if not self.sync_ga:
             return
@@ -267,7 +277,7 @@ class Bridge:
 
     @property
     def connected(self):
-        return self.channel is not None and time.monotonic() - self.last_seen < 90
+        return self.channel is not None and time.monotonic() - self.last_seen < 150
 
     # ---------------- avvio
     async def start(self):
@@ -331,6 +341,9 @@ class Bridge:
             elif svc == CONNSTATE_REQ:  # canale non valido: il client si stacca
                 self.send_tunnel(frame(CONNSTATE_RES, bytes([body[0], 0x21])), addr)
             return
+
+        if self.client is not None and addr == self.client:
+            self.last_seen = time.monotonic()  # qualsiasi pacchetto della centrale e' segno di vita
 
         if svc == CONNECT_REQ:
             new_ch = (self.channel or 0) % 255 + 1
@@ -448,8 +461,11 @@ class Bridge:
         dst = cemi[o + 4:o + 6]
         apci = ((cemi[o + 7] & 0x03) << 8) | cemi[o + 8]
         if apci & 0x3C0 == 0x000:  # GroupValueRead
-            if self.answer_read(dst):
-                return
+            if not self.answer_read(dst):
+                self.missing.add(ga_str(dst))
+                if not self.missing_task:
+                    self.missing_task = asyncio.get_running_loop().call_later(5, self.report_missing)
+            return  # la centrale non risponde alle letture: non la disturbiamo
         if self.status_ga and dst == self.status_ga:
             return
         asyncio.create_task(self.send_to_client(bytes(cemi)))
