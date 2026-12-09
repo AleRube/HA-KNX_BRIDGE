@@ -22,7 +22,7 @@ Centrale INIM (PrimeLAN) --tunneling--> INIM KNX Bridge --routing (multicast)-->
 1. In Home Assistant: **Impostazioni → Componenti aggiuntivi → Store → ⋮ → Repository**, aggiungi
    `https://github.com/AleRube/HA-KNX_BRIDGE`
 2. Installa **INIM KNX Bridge** e avvialo.
-3. Integrazione **KNX** di Home Assistant: tipo di connessione **Routing** (multicast `224.0.23.12`, porta `3671`).
+3. Integrazione **KNX** di Home Assistant: tipo di connessione **Routing** (multicast `224.0.23.12`, porta `3671`). **Non usare Tunneling**: il tunnel del ponte è riservato alla centrale.
 4. In **Prime/STUDIO → Programmazione KNX**:
    - Indirizzo IP del gateway KNX: IP di Home Assistant
    - Porta UDP del gateway KNX: `3671` (opzione `tunnel_port`)
@@ -38,6 +38,7 @@ Centrale INIM (PrimeLAN) --tunneling--> INIM KNX Bridge --routing (multicast)-->
 | `bridge_address` | `1.1.249` | Indirizzo usato dal ponte per pubblicare lo stato |
 | `status_ga` | `15/7/255` | Indirizzo di gruppo dello stato di collegamento (vuoto = disattivato) |
 | `local_ip` | vuoto | IP di Home Assistant (vuoto = automatico) |
+| `panel_ip` | vuoto | IP della centrale: se impostato, solo lei può collegarsi al tunnel |
 | `log_telegrams` | `true` | Scrive ogni telegramma nel log |
 
 Esempio di sensore in Home Assistant:

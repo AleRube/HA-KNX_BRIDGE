@@ -41,6 +41,7 @@ def load_options():
         "bridge_address": "1.1.249",
         "status_ga": "15/7/255",
         "local_ip": "",
+        "panel_ip": "",
         "log_telegrams": True,
     }
     try:
@@ -135,6 +136,8 @@ class Bridge:
         self.bridge_ia = ia_bytes(opts["bridge_address"])
         self.status_ga = ga_bytes(opts["status_ga"]) if opts.get("status_ga") else None
         self.log_tg = bool(opts["log_telegrams"])
+        self.panel_ip = (opts.get("panel_ip") or "").strip()
+        self.rejected = set()     # client rifiutati (per non ripetere il log)
 
         self.client = None        # (ip, porta) della centrale
         self.channel = None       # canale tunnel
@@ -157,6 +160,9 @@ class Bridge:
             self.client = tuple(st["client"]) if st.get("client") else None
             self.channel = st.get("channel")
             self.tx_seq = int(st.get("tx_seq", 0))
+            if self.client and not self.allowed(self.client):
+                log.info("Stato salvato di %s ignorato (non e' la centrale)", self.client[0])
+                self.client, self.channel, self.tx_seq = None, None, 0
             log.info("Stato ripristinato: centrale %s, canale %s, seq %s",
                      self.client, self.channel, self.tx_seq)
         except FileNotFoundError:
@@ -173,6 +179,21 @@ class Bridge:
             os.replace(tmp, STATE_FILE)
         except Exception as e:
             log.warning("Impossibile salvare lo stato: %s", e)
+
+    def allowed(self, addr):
+        """Il tunnel e' riservato alla centrale: HA (stesso IP del ponte) deve usare il routing."""
+        if self.panel_ip:
+            return addr[0] == self.panel_ip
+        return addr[0] != self.local_ip
+
+    def reject(self, addr):
+        if addr[0] not in self.rejected:
+            self.rejected.add(addr[0])
+            if addr[0] == self.local_ip:
+                log.warning("Home Assistant (%s) prova a collegarsi in Tunneling: va configurata "
+                            "l'integrazione KNX in Routing. Collegamento rifiutato.", addr[0])
+            else:
+                log.warning("Collegamento da %s rifiutato (panel_ip = %s)", addr[0], self.panel_ip)
 
     @property
     def connected(self):
@@ -227,6 +248,14 @@ class Bridge:
             return
         svc = struct.unpack("!H", data[2:4])[0]
         body = data[6:]
+
+        if not self.allowed(addr):
+            self.reject(addr)
+            if svc == CONNECT_REQ:  # risposta: nessuna connessione disponibile
+                self.send_tunnel(frame(CONNECT_RES, bytes([0, 0x24])), addr)
+            elif svc == CONNSTATE_REQ:  # canale non valido: il client si stacca
+                self.send_tunnel(frame(CONNSTATE_RES, bytes([body[0], 0x21])), addr)
+            return
 
         if svc == CONNECT_REQ:
             new_ch = (self.channel or 0) % 255 + 1
@@ -363,8 +392,11 @@ class Bridge:
                     if conn:
                         log.info("Centrale COLLEGATA")
                     else:
-                        log.warning("Centrale SCOLLEGATA (nessun segnale da %s s)",
-                                    int(now - self.last_seen) if self.last_seen else "avvio")
+                        if self.last_seen:
+                            log.warning("Centrale SCOLLEGATA (nessun segnale da %s s)",
+                                        int(now - self.last_seen))
+                        else:
+                            log.info("In attesa della centrale...")
                 self.publish_status(conn)
                 last_report = now
 
