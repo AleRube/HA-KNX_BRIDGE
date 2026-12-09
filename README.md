@@ -25,7 +25,7 @@ Centrale INIM (PrimeLAN) --tunneling--> INIM KNX Bridge --routing (multicast)-->
 3. Integrazione **KNX** di Home Assistant: tipo di connessione **Routing** (multicast `224.0.23.12`, porta `3671`).
 4. In **Prime/STUDIO → Programmazione KNX**:
    - Indirizzo IP del gateway KNX: IP di Home Assistant
-   - Porta UDP del gateway KNX: `3700` (opzione `tunnel_port`)
+   - Porta UDP del gateway KNX: `3671` (opzione `tunnel_port`)
    - Indirizzo fisico del gateway KNX: un indirizzo libero (es. `1.1.200`). **La centrale lo usa come mittente dei propri telegrammi**: non usare l'indirizzo del ponte né quelli di altri dispositivi.
    - Il codice utente selezionato come "Codice di centrale" deve avere un **PIN** e i permessi su aree e uscite da comandare.
 
@@ -33,7 +33,7 @@ Centrale INIM (PrimeLAN) --tunneling--> INIM KNX Bridge --routing (multicast)-->
 
 | Opzione | Default | Descrizione |
 |---|---|---|
-| `tunnel_port` | `3700` | Porta UDP su cui si collega la centrale |
+| `tunnel_port` | `3671` | Porta UDP su cui si collega la centrale |
 | `client_address` | `1.1.251` | Indirizzo assegnato alla connessione tunnel |
 | `bridge_address` | `1.1.249` | Indirizzo usato dal ponte per pubblicare lo stato |
 | `status_ga` | `15/7/255` | Indirizzo di gruppo dello stato di collegamento (vuoto = disattivato) |

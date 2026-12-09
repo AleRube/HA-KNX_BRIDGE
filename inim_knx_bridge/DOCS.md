@@ -8,7 +8,7 @@ Se il ponte si riavvia, riprende il collegamento della centrale senza che questa
 debba ricollegarsi (canale e sequenza salvati in /data/state.json).
 
 ## Opzioni
-- tunnel_port: porta UDP su cui la centrale si collega (in Prime/STUDIO: "Porta UDP del gateway KNX"). Default 3700.
+- tunnel_port: porta UDP su cui la centrale si collega (in Prime/STUDIO: "Porta UDP del gateway KNX"). Default 3671 (la stessa di un gateway KNX standard).
 - client_address: indirizzo assegnato alla centrale nella connessione (la INIM usa comunque quello impostato in Prime/STUDIO).
 - bridge_address: indirizzo usato dal ponte per pubblicare lo stato.
 - status_ga: indirizzo di gruppo su cui viene pubblicato 1 = centrale collegata, 0 = scollegata (ogni 60 s e a ogni cambio). Vuoto per disattivare.

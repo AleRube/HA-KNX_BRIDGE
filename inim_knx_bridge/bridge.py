@@ -36,7 +36,7 @@ log = logging.getLogger("bridge")
 # ----------------------------------------------------------------- utilità
 def load_options():
     opts = {
-        "tunnel_port": 3700,
+        "tunnel_port": 3671,
         "client_address": "1.1.251",
         "bridge_address": "1.1.249",
         "status_ga": "15/7/255",
@@ -181,8 +181,14 @@ class Bridge:
     # ---------------- avvio
     async def start(self):
         loop = asyncio.get_running_loop()
-        self.tunnel, _ = await loop.create_datagram_endpoint(
-            lambda: TunnelProto(self), local_addr=("0.0.0.0", self.port))
+        # Socket del tunnel legato all'IP preciso di HA: se la porta e' 3671, HA in
+        # routing ascolta sulla stessa porta (indirizzo generico) e i pacchetti unicast
+        # della centrale vanno comunque al socket piu' specifico, cioe' a questo.
+        t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        t.bind((self.local_ip, self.port))
+        t.setblocking(False)
+        self.tunnel, _ = await loop.create_datagram_endpoint(lambda: TunnelProto(self), sock=t)
 
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
