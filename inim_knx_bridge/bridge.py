@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""
+INIM KNX Bridge
+---------------
+Tunneling server KNXnet/IP per la centrale INIM (PrimeLAN)  <->  KNXnet/IP Routing
+(multicast 224.0.23.12:3671) verso Home Assistant.
+
+- Accetta la connessione tunnel della centrale e la "riprende" anche dopo un riavvio
+  del ponte (canale e numero di sequenza salvati in /data/state.json).
+- Inoltra i telegrammi della centrale a HA via routing, e i comandi di HA alla centrale.
+- Pubblica su un indirizzo di gruppo lo stato di collegamento della centrale.
+"""
+import asyncio
+import json
+import logging
+import os
+import socket
+import struct
+import time
+
+OPTIONS_FILE = "/data/options.json"
+STATE_FILE = "/data/state.json"
+MCAST_GRP = "224.0.23.12"
+MCAST_PORT = 3671
+
+# Servizi KNXnet/IP
+CONNECT_REQ, CONNECT_RES = 0x0205, 0x0206
+CONNSTATE_REQ, CONNSTATE_RES = 0x0207, 0x0208
+DISCONNECT_REQ, DISCONNECT_RES = 0x0209, 0x020A
+TUNNEL_REQ, TUNNEL_ACK = 0x0420, 0x0421
+ROUTING_IND = 0x0530
+
+log = logging.getLogger("bridge")
+
+
+# ----------------------------------------------------------------- utilità
+def load_options():
+    opts = {
+        "tunnel_port": 3700,
+        "client_address": "1.1.251",
+        "bridge_address": "1.1.249",
+        "status_ga": "15/7/255",
+        "local_ip": "",
+        "log_telegrams": True,
+    }
+    try:
+        with open(OPTIONS_FILE) as f:
+            opts.update({k: v for k, v in json.load(f).items() if v is not None})
+    except FileNotFoundError:
+        pass
+    return opts
+
+
+def ia_bytes(s):
+    a, l, d = (int(x) for x in s.split("."))
+    return bytes([(a << 4) | l, d])
+
+
+def ga_bytes(s):
+    m, mi, sub = (int(x) for x in s.split("/"))
+    return bytes([(m << 3) | mi, sub])
+
+
+def ia_str(b):
+    return f"{b[0] >> 4}.{b[0] & 15}.{b[1]}"
+
+
+def ga_str(b):
+    return f"{b[0] >> 3}/{b[0] & 7}/{b[1]}"
+
+
+def frame(service, body):
+    return struct.pack("!BBHH", 6, 0x10, service, 6 + len(body)) + body
+
+
+def hpai(ip, port):
+    return bytes([8, 1]) + socket.inet_aton(ip) + struct.pack("!H", port)
+
+
+def detect_local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))  # nessun pacchetto inviato, serve solo a scegliere l'interfaccia
+        return s.getsockname()[0]
+    finally:
+        s.close()
+
+
+def describe(cemi):
+    """Descrizione leggibile di un telegramma cEMI (solo per il log)."""
+    try:
+        o = 2 + cemi[1]
+        ctrl2 = cemi[o + 1]
+        src = ia_str(cemi[o + 2:o + 4])
+        dst_b = cemi[o + 4:o + 6]
+        dst = ga_str(dst_b) if ctrl2 & 0x80 else ia_str(dst_b)
+        npdu_len = cemi[o + 6]
+        apci = ((cemi[o + 7] & 0x03) << 8) | cemi[o + 8]
+        kind = {0x000: "Read", 0x040: "Response", 0x080: "Write"}.get(apci & 0x3C0, f"APCI {apci:#x}")
+        if kind == "Read":
+            val = ""
+        elif npdu_len == 1:
+            val = str(cemi[o + 8] & 0x3F)
+        else:
+            val = cemi[o + 9:].hex(" ")
+        return f"{src} -> {dst} {kind} {val}".rstrip()
+    except Exception:
+        return cemi.hex(" ")
+
+
+# ----------------------------------------------------------------- protocolli UDP
+class TunnelProto(asyncio.DatagramProtocol):
+    def __init__(self, bridge):
+        self.bridge = bridge
+
+    def datagram_received(self, data, addr):
+        self.bridge.on_tunnel(data, addr)
+
+
+class RoutingProto(asyncio.DatagramProtocol):
+    def __init__(self, bridge):
+        self.bridge = bridge
+
+    def datagram_received(self, data, addr):
+        self.bridge.on_routing(data, addr)
+
+
+# ----------------------------------------------------------------- ponte
+class Bridge:
+    def __init__(self, opts):
+        self.opts = opts
+        self.local_ip = opts["local_ip"] or detect_local_ip()
+        self.port = int(opts["tunnel_port"])
+        self.client_ia = ia_bytes(opts["client_address"])
+        self.bridge_ia = ia_bytes(opts["bridge_address"])
+        self.status_ga = ga_bytes(opts["status_ga"]) if opts.get("status_ga") else None
+        self.log_tg = bool(opts["log_telegrams"])
+
+        self.client = None        # (ip, porta) della centrale
+        self.channel = None       # canale tunnel
+        self.tx_seq = 0           # prossima sequenza verso la centrale
+        self.rx_seq = None        # ultima sequenza ricevuta dalla centrale
+        self.last_seen = 0.0      # ultimo pacchetto ricevuto dalla centrale
+        self.pending = {}         # seq -> future in attesa di ACK
+        self.send_lock = asyncio.Lock()
+        self.echo = []            # (bytes, t) inviati in multicast, per scartare l'eco
+        self.published = None     # ultimo stato pubblicato su status_ga
+        self.tunnel = None
+        self.routing = None
+        self.load_state()
+
+    # ---------------- stato persistente
+    def load_state(self):
+        try:
+            with open(STATE_FILE) as f:
+                st = json.load(f)
+            self.client = tuple(st["client"]) if st.get("client") else None
+            self.channel = st.get("channel")
+            self.tx_seq = int(st.get("tx_seq", 0))
+            log.info("Stato ripristinato: centrale %s, canale %s, seq %s",
+                     self.client, self.channel, self.tx_seq)
+        except FileNotFoundError:
+            log.info("Nessuno stato salvato: attendo la centrale")
+        except Exception as e:
+            log.warning("Stato salvato non leggibile (%s): riparto da zero", e)
+
+    def save_state(self):
+        try:
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"client": list(self.client) if self.client else None,
+                           "channel": self.channel, "tx_seq": self.tx_seq}, f)
+            os.replace(tmp, STATE_FILE)
+        except Exception as e:
+            log.warning("Impossibile salvare lo stato: %s", e)
+
+    @property
+    def connected(self):
+        return self.channel is not None and time.monotonic() - self.last_seen < 90
+
+    # ---------------- avvio
+    async def start(self):
+        loop = asyncio.get_running_loop()
+        self.tunnel, _ = await loop.create_datagram_endpoint(
+            lambda: TunnelProto(self), local_addr=("0.0.0.0", self.port))
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        s.bind((MCAST_GRP, MCAST_PORT))
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                     socket.inet_aton(MCAST_GRP) + socket.inet_aton(self.local_ip))
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(self.local_ip))
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 16)
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)  # HA gira sullo stesso host
+        s.setblocking(False)
+        self.routing, _ = await loop.create_datagram_endpoint(lambda: RoutingProto(self), sock=s)
+
+        log.info("Ponte avviato: tunnel su %s:%s, routing %s:%s",
+                 self.local_ip, self.port, MCAST_GRP, MCAST_PORT)
+        asyncio.create_task(self.watchdog())
+
+    # ---------------- lato centrale (tunnel)
+    def send_tunnel(self, pkt, addr):
+        self.tunnel.sendto(pkt, addr)
+
+    def adopt(self, ch, addr, why):
+        if self.channel != ch or self.client != addr:
+            log.info("Riprendo il collegamento della centrale %s:%s canale %s (%s)",
+                     addr[0], addr[1], ch, why)
+            self.channel, self.client = ch, addr
+            self.rx_seq = None
+            self.save_state()
+
+    def on_tunnel(self, data, addr):
+        if len(data) < 6 or data[0] != 6 or data[1] != 0x10:
+            return
+        svc = struct.unpack("!H", data[2:4])[0]
+        body = data[6:]
+
+        if svc == CONNECT_REQ:
+            new_ch = (self.channel or 0) % 255 + 1
+            self.channel, self.client = new_ch, addr
+            self.tx_seq, self.rx_seq = 0, None
+            self.last_seen = time.monotonic()
+            self.save_state()
+            resp = bytes([new_ch, 0x00]) + hpai(self.local_ip, self.port) + bytes([4, 4]) + self.client_ia
+            self.send_tunnel(frame(CONNECT_RES, resp), addr)
+            log.info("Centrale collegata da %s:%s, canale %s", addr[0], addr[1], new_ch)
+
+        elif svc == CONNSTATE_REQ:
+            ch = body[0]
+            self.adopt(ch, addr, "controllo connessione")
+            self.last_seen = time.monotonic()
+            self.send_tunnel(frame(CONNSTATE_RES, bytes([ch, 0x00])), addr)
+
+        elif svc == DISCONNECT_REQ:
+            ch = body[0]
+            self.send_tunnel(frame(DISCONNECT_RES, bytes([ch, 0x00])), addr)
+            if ch == self.channel:
+                log.info("La centrale ha chiuso il canale %s", ch)
+                self.channel = None
+                self.save_state()
+
+        elif svc == DISCONNECT_RES:
+            log.info("La centrale ha confermato la chiusura del canale")
+
+        elif svc == TUNNEL_ACK:
+            seq = body[2]
+            fut = self.pending.get(seq)
+            if fut and not fut.done():
+                fut.set_result(body[3])
+
+        elif svc == TUNNEL_REQ:
+            ch, seq = body[1], body[2]
+            cemi = bytearray(body[4:])
+            self.adopt(ch, addr, "telegramma")
+            self.last_seen = time.monotonic()
+            self.send_tunnel(frame(TUNNEL_ACK, bytes([4, ch, seq, 0])), addr)
+            if seq == self.rx_seq:
+                return  # ripetizione già gestita
+            self.rx_seq = seq
+            if not cemi or cemi[0] != 0x11:  # solo L_Data.req
+                return
+            o = 2 + cemi[1]
+            if cemi[o + 2:o + 4] == b"\x00\x00":
+                cemi[o + 2:o + 4] = self.client_ia
+            con = bytearray(cemi)
+            con[0] = 0x2E  # L_Data.con verso la centrale
+            asyncio.create_task(self.send_to_client(bytes(con), log_it=False))
+            ind = bytearray(cemi)
+            ind[0] = 0x29  # L_Data.ind verso HA
+            self.send_routing(bytes(ind))
+            if self.log_tg:
+                log.info("Centrale -> HA   %s", describe(ind))
+
+    async def send_to_client(self, cemi, log_it=True):
+        async with self.send_lock:
+            if self.channel is None or self.client is None:
+                if log_it:
+                    log.warning("Centrale non collegata, telegramma perso: %s", describe(cemi))
+                return False
+            loop = asyncio.get_running_loop()
+            seq = self.tx_seq
+            pkt = frame(TUNNEL_REQ, bytes([4, self.channel, seq, 0]) + cemi)
+            for _ in range(2):
+                fut = loop.create_future()
+                self.pending[seq] = fut
+                self.send_tunnel(pkt, self.client)
+                try:
+                    await asyncio.wait_for(fut, 1.0)
+                    self.tx_seq = (seq + 1) % 256
+                    self.save_state()
+                    if log_it and self.log_tg:
+                        log.info("HA -> Centrale   %s", describe(cemi))
+                    return True
+                except asyncio.TimeoutError:
+                    pass
+                finally:
+                    self.pending.pop(seq, None)
+            log.warning("Nessuna conferma dalla centrale (seq %s): chiedo un nuovo collegamento", seq)
+            self.tx_seq = (seq + 1) % 256
+            self.send_tunnel(frame(DISCONNECT_REQ, bytes([self.channel, 0]) +
+                                   hpai(self.local_ip, self.port)), self.client)
+            self.channel = None
+            self.save_state()
+            return False
+
+    # ---------------- lato Home Assistant (routing)
+    def send_routing(self, cemi):
+        pkt = frame(ROUTING_IND, cemi)
+        now = time.monotonic()
+        self.echo = [(p, t) for p, t in self.echo if now - t < 3] + [(pkt, now)]
+        self.routing.sendto(pkt, (MCAST_GRP, MCAST_PORT))
+
+    def on_routing(self, data, addr):
+        if len(data) < 6 or data[0] != 6 or data[1] != 0x10:
+            return
+        if struct.unpack("!H", data[2:4])[0] != ROUTING_IND:
+            return
+        now = time.monotonic()
+        for i, (p, t) in enumerate(self.echo):
+            if p == data and now - t < 3:
+                del self.echo[i]
+                return  # eco di un nostro invio
+        cemi = data[6:]
+        if not cemi or cemi[0] != 0x29:
+            return
+        o = 2 + cemi[1]
+        if not cemi[o + 1] & 0x80:
+            return  # solo telegrammi di gruppo
+        if self.status_ga and cemi[o + 4:o + 6] == self.status_ga:
+            return
+        asyncio.create_task(self.send_to_client(bytes(cemi)))
+
+    # ---------------- stato del collegamento
+    def publish_status(self, value):
+        if not self.status_ga:
+            return
+        cemi = bytes([0x29, 0x00, 0xBC, 0xE0]) + self.bridge_ia + self.status_ga + \
+            bytes([0x01, 0x00, 0x80 | (1 if value else 0)])
+        self.send_routing(cemi)
+        self.published = value
+
+    async def watchdog(self):
+        last_report = 0.0
+        while True:
+            await asyncio.sleep(10)
+            conn = self.connected
+            now = time.monotonic()
+            if conn != self.published or now - last_report > 60:
+                if conn != self.published:
+                    if conn:
+                        log.info("Centrale COLLEGATA")
+                    else:
+                        log.warning("Centrale SCOLLEGATA (nessun segnale da %s s)",
+                                    int(now - self.last_seen) if self.last_seen else "avvio")
+                self.publish_status(conn)
+                last_report = now
+
+
+async def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    bridge = Bridge(load_options())
+    await bridge.start()
+    await asyncio.Event().wait()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

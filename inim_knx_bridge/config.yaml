@@ -1,0 +1,29 @@
+name: INIM KNX Bridge
+version: "1.0.0"
+slug: inim_knx_bridge
+description: Ponte KNX tra la centrale INIM (PrimeLAN) e Home Assistant (routing)
+url: https://github.com/AleRube/HA-KNX_BRIDGE
+arch:
+  - aarch64
+  - amd64
+  - armv7
+  - armhf
+  - i386
+init: false
+startup: services
+boot: auto
+host_network: true
+options:
+  tunnel_port: 3700
+  client_address: "1.1.251"
+  bridge_address: "1.1.249"
+  status_ga: "15/7/255"
+  local_ip: ""
+  log_telegrams: true
+schema:
+  tunnel_port: port
+  client_address: str
+  bridge_address: str
+  status_ga: str
+  local_ip: str?
+  log_telegrams: bool
