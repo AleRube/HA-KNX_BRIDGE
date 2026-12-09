@@ -20,6 +20,7 @@ import time
 
 OPTIONS_FILE = "/data/options.json"
 STATE_FILE = "/data/state.json"
+CACHE_FILE = "/data/cache.json"
 MCAST_GRP = "224.0.23.12"
 MCAST_PORT = 3671
 
@@ -42,6 +43,7 @@ def load_options():
         "status_ga": "15/7/255",
         "local_ip": "",
         "panel_ip": "",
+        "sync_ga": "0/7/255",
         "log_telegrams": True,
     }
     try:
@@ -138,6 +140,10 @@ class Bridge:
         self.log_tg = bool(opts["log_telegrams"])
         self.panel_ip = (opts.get("panel_ip") or "").strip()
         self.rejected = set()     # client rifiutati (per non ripetere il log)
+        self.sync_ga = ga_bytes(opts["sync_ga"]) if opts.get("sync_ga") else None
+        self.cache = {}           # "ga" (hex) -> cEMI dell'ultimo valore inviato dalla centrale
+        self.cache_dirty = False
+        self.need_sync = False    # chiedere il SYNC alla centrale al primo contatto
 
         self.client = None        # (ip, porta) della centrale
         self.channel = None       # canale tunnel
@@ -151,6 +157,8 @@ class Bridge:
         self.tunnel = None
         self.routing = None
         self.load_state()
+        self.load_cache()
+        self.need_sync = self.channel is not None  # ripresa dopo un riavvio: stati da rinfrescare
 
     # ---------------- stato persistente
     def load_state(self):
@@ -169,6 +177,68 @@ class Bridge:
             log.info("Nessuno stato salvato: attendo la centrale")
         except Exception as e:
             log.warning("Stato salvato non leggibile (%s): riparto da zero", e)
+
+    def load_cache(self):
+        try:
+            with open(CACHE_FILE) as f:
+                self.cache = {k: bytes.fromhex(v) for k, v in json.load(f).items()}
+            log.info("Memoria stati: %s indirizzi", len(self.cache))
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log.warning("Memoria stati non leggibile (%s): riparto vuota", e)
+
+    async def cache_saver(self):
+        while True:
+            await asyncio.sleep(5)
+            if self.cache_dirty:
+                self.cache_dirty = False
+                try:
+                    tmp = CACHE_FILE + ".tmp"
+                    with open(tmp, "w") as f:
+                        json.dump({k: v.hex() for k, v in self.cache.items()}, f)
+                    os.replace(tmp, CACHE_FILE)
+                except Exception as e:
+                    log.warning("Impossibile salvare la memoria stati: %s", e)
+
+    def remember(self, cemi):
+        """Memorizza il valore di un Write/Response di gruppo inviato dalla centrale."""
+        o = 2 + cemi[1]
+        if not cemi[o + 1] & 0x80:
+            return
+        apci = ((cemi[o + 7] & 0x03) << 8) | cemi[o + 8]
+        if apci & 0x3C0 not in (0x040, 0x080):
+            return
+        key = cemi[o + 4:o + 6].hex()
+        if self.cache.get(key) != bytes(cemi):
+            self.cache[key] = bytes(cemi)
+            self.cache_dirty = True
+
+    def answer_read(self, dst):
+        """Risponde a una lettura di HA con il valore in memoria. True se ha risposto."""
+        if self.status_ga and dst == self.status_ga:
+            cemi = bytes([0x29, 0x00, 0xBC, 0xE0]) + self.bridge_ia + self.status_ga + \
+                bytes([0x01, 0x00, 0x40 | (1 if self.connected else 0)])
+            self.send_routing(cemi)
+            return True
+        cached = self.cache.get(dst.hex())
+        if not cached:
+            return False
+        resp = bytearray(cached)
+        resp[0] = 0x29
+        o = 2 + resp[1]
+        resp[o + 8] = (resp[o + 8] & 0x3F) | 0x40  # Write -> Response
+        self.send_routing(bytes(resp))
+        if self.log_tg:
+            log.info("Memoria -> HA   %s", describe(resp))
+        return True
+
+    async def request_sync(self):
+        if not self.sync_ga:
+            return
+        cemi = bytes([0x29, 0x00, 0xBC, 0xE0]) + self.bridge_ia + self.sync_ga + bytes([0x01, 0x00, 0x81])
+        log.info("Chiedo alla centrale di rimandare tutti gli stati (SYNC su %s)", ga_str(self.sync_ga))
+        await self.send_to_client(cemi)
 
     def save_state(self):
         try:
@@ -230,6 +300,7 @@ class Bridge:
         log.info("Ponte avviato: tunnel su %s:%s, routing %s:%s",
                  self.local_ip, self.port, MCAST_GRP, MCAST_PORT)
         asyncio.create_task(self.watchdog())
+        asyncio.create_task(self.cache_saver())
 
     # ---------------- lato centrale (tunnel)
     def send_tunnel(self, pkt, addr):
@@ -242,6 +313,10 @@ class Bridge:
             self.channel, self.client = ch, addr
             self.rx_seq = None
             self.save_state()
+            self.need_sync = True
+        if self.need_sync:
+            self.need_sync = False
+            asyncio.get_running_loop().call_later(2, lambda: asyncio.ensure_future(self.request_sync()))
 
     def on_tunnel(self, data, addr):
         if len(data) < 6 or data[0] != 6 or data[1] != 0x10:
@@ -262,6 +337,7 @@ class Bridge:
             self.channel, self.client = new_ch, addr
             self.tx_seq, self.rx_seq = 0, None
             self.last_seen = time.monotonic()
+            self.need_sync = False  # al collegamento la centrale manda gia' tutti gli stati
             self.save_state()
             resp = bytes([new_ch, 0x00]) + hpai(self.local_ip, self.port) + bytes([4, 4]) + self.client_ia
             self.send_tunnel(frame(CONNECT_RES, resp), addr)
@@ -309,6 +385,7 @@ class Bridge:
             asyncio.create_task(self.send_to_client(bytes(con), log_it=False))
             ind = bytearray(cemi)
             ind[0] = 0x29  # L_Data.ind verso HA
+            self.remember(ind)
             self.send_routing(bytes(ind))
             if self.log_tg:
                 log.info("Centrale -> HA   %s", describe(ind))
@@ -368,7 +445,12 @@ class Bridge:
         o = 2 + cemi[1]
         if not cemi[o + 1] & 0x80:
             return  # solo telegrammi di gruppo
-        if self.status_ga and cemi[o + 4:o + 6] == self.status_ga:
+        dst = cemi[o + 4:o + 6]
+        apci = ((cemi[o + 7] & 0x03) << 8) | cemi[o + 8]
+        if apci & 0x3C0 == 0x000:  # GroupValueRead
+            if self.answer_read(dst):
+                return
+        if self.status_ga and dst == self.status_ga:
             return
         asyncio.create_task(self.send_to_client(bytes(cemi)))
 

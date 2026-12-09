@@ -15,6 +15,8 @@ Centrale INIM (PrimeLAN) --tunneling--> INIM KNX Bridge --routing (multicast)-->
 - I telegrammi della centrale arrivano a Home Assistant in KNX Routing (224.0.23.12:3671), e i comandi di HA arrivano alla centrale.
 - Se il ponte si riavvia, **riprende il collegamento della centrale** senza che questa debba ricollegarsi.
 - Pubblica su un indirizzo di gruppo (default `15/7/255`) lo stato di collegamento della centrale: 1 = collegata, 0 = scollegata.
+- **Memoria degli stati**: risponde alle letture di Home Assistant con l'ultimo valore ricevuto dalla centrale (che non risponde alle letture). Con `sync_state: init` le entità hanno lo stato corretto subito dopo l'avvio di HA.
+- **SYNC automatico**: dopo un riavvio del ponte chiede alla centrale di rimandare tutti gli stati (richiede il SYNC abilitato in Prime/STUDIO).
 - Log leggibile di ogni telegramma.
 
 ### Installazione
@@ -28,6 +30,7 @@ Centrale INIM (PrimeLAN) --tunneling--> INIM KNX Bridge --routing (multicast)-->
    - Porta UDP del gateway KNX: `3671` (opzione `tunnel_port`)
    - Indirizzo fisico del gateway KNX: un indirizzo libero (es. `1.1.200`). **La centrale lo usa come mittente dei propri telegrammi**: non usare l'indirizzo del ponte né quelli di altri dispositivi.
    - Il codice utente selezionato come "Codice di centrale" deve avere un **PIN** e i permessi su aree e uscite da comandare.
+   - Abilitazione funzionalità SYNC: indirizzo `0/7/255` (opzione `sync_ga`).
 
 ### Opzioni
 
@@ -39,6 +42,7 @@ Centrale INIM (PrimeLAN) --tunneling--> INIM KNX Bridge --routing (multicast)-->
 | `status_ga` | `15/7/255` | Indirizzo di gruppo dello stato di collegamento (vuoto = disattivato) |
 | `local_ip` | vuoto | IP di Home Assistant (vuoto = automatico) |
 | `panel_ip` | vuoto | IP della centrale: se impostato, solo lei può collegarsi al tunnel |
+| `sync_ga` | `0/7/255` | Indirizzo SYNC della centrale: dopo un riavvio il ponte chiede tutti gli stati |
 | `log_telegrams` | `true` | Scrive ogni telegramma nel log |
 
 Esempio di sensore in Home Assistant:
@@ -49,7 +53,7 @@ knx:
     - name: "Centrale INIM collegata"
       state_address: "15/7/255"
       device_class: connectivity
-      sync_state: false
+      sync_state: init
 ```
 
 ### Avvertenze
